@@ -264,19 +264,23 @@ mod tests {
         let dir = std::env::temp_dir().join("lbf-rec-test");
         let _ = std::fs::create_dir_all(&dir);
         // System audio for ~1.2 s on the default device (silence is padded in when nothing plays).
-        let shared = std::sync::Arc::new(crate::capture::Shared::default());
-        let s2 = std::sync::Arc::clone(&shared);
-        let wav = dir.join("loop.wav");
-        let w2 = wav.clone();
-        let t = std::thread::spawn(move || {
-            let _c = lbf_win::com::ComGuard::sta();
-            crate::capture::record(&w2, true, None, &s2)
-        });
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let frames = t.join().unwrap().unwrap();
-        assert!(frames > RATE as u64 * 8 / 10, "{frames}");
-        assert!(!crate::capture::devices(true).is_empty());
+        // CI machines have no audio device at all: only the recording part is skipped there.
+        if crate::capture::devices(true).is_empty() {
+            eprintln!("no audio output device: recording part skipped");
+        } else {
+            let shared = std::sync::Arc::new(crate::capture::Shared::default());
+            let s2 = std::sync::Arc::clone(&shared);
+            let wav = dir.join("loop.wav");
+            let w2 = wav.clone();
+            let t = std::thread::spawn(move || {
+                let _c = lbf_win::com::ComGuard::sta();
+                crate::capture::record(&w2, true, None, &s2)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let frames = t.join().unwrap().unwrap();
+            assert!(frames > RATE as u64 * 8 / 10, "{frames}");
+        }
         // A 2-second 440 Hz tone that is silent for its first half second.
         let tone: Vec<i16> = (0..RATE as usize * 2)
             .flat_map(|i| {
