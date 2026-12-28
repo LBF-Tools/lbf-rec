@@ -1,0 +1,8 @@
+{
+  "name": "LBF Rec",
+  "exe": "lbfrec",
+  "package": "lbf-rec",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Rec"
+}
