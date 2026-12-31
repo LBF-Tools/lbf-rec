@@ -2,10 +2,12 @@
 //! Reading WAV files back (streaming), waveform peaks, trimming, and saving as WAV, M4A (AAC) or MP3 through
 //! Media Foundation.
 
-use crate::capture::wav_header_for;
+use crate::capture::{NOT_FINISHED, io_text, wav_header};
+use lbf_i18n::tr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::PCWSTR;
 
@@ -25,7 +27,22 @@ impl Format {
             Format::Mp3 => "mp3",
         }
     }
+    pub fn of(p: &Path) -> Option<Format> {
+        let e = p.extension()?;
+        Format::ALL.into_iter().find(|f| e.eq_ignore_ascii_case(f.ext()))
+    }
+    /// Sample rates that the encoders of Windows take.
+    fn takes(self, rate: u32) -> bool {
+        match self {
+            Format::Wav => true,
+            Format::M4a => [44_100, 48_000].contains(&rate),
+            Format::Mp3 => [32_000, 44_100, 48_000].contains(&rate),
+        }
+    }
 }
+
+/// Frames read at a time.
+const CHUNK: u64 = 48_000;
 
 /// A 16-bit PCM WAV file opened for streaming reads.
 pub struct WavSrc {
@@ -38,40 +55,57 @@ pub struct WavSrc {
 
 impl WavSrc {
     pub fn open(p: &Path) -> Result<WavSrc, String> {
-        let mut f = File::open(p).map_err(|e| e.to_string())?;
-        let size = f.metadata().map_err(|e| e.to_string())?.len();
+        let unsupported = || tr("unsupported-wav");
+        let mut f = File::open(p).map_err(io_text)?;
+        let size = f.metadata().map_err(io_text)?.len();
         let mut head = [0u8; 12];
-        f.read_exact(&mut head).map_err(|_| "not a WAV file".to_string())?;
-        if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
-            return Err("not a WAV file".into());
+        f.read_exact(&mut head).map_err(|_| unsupported())?;
+        // RF64 is WAV with sizes above 4 GB.
+        if !(&head[0..4] == b"RIFF" || &head[0..4] == b"RF64") || &head[8..12] != b"WAVE" {
+            return Err(unsupported());
         }
-        let (mut rate, mut channels, mut bits, mut tag) = (0u32, 0u16, 0u16, 0u16);
+        let (mut rate, mut channels, mut bits, mut pcm) = (0u32, 0u16, 0u16, false);
+        // Size of the sound in an RF64 file.
+        let mut big = None;
+        // A recording of ours that was interrupted goes on behind what its header says.
+        let mut unfinished = false;
         let mut pos = 12u64;
         loop {
             let mut ch = [0u8; 8];
-            f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+            f.seek(SeekFrom::Start(pos)).map_err(io_text)?;
             if f.read_exact(&mut ch).is_err() {
-                return Err("no audio data".into());
+                return Err(unsupported());
             }
             let len = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+            let mut b = [0u8; 28];
+            let n = len.min(28) as usize;
+            if &ch[0..4] != b"data" && f.read_exact(&mut b[..n]).is_err() {
+                return Err(unsupported());
+            }
             match &ch[0..4] {
+                b"ds64" => {
+                    let at = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| b[i + k]));
+                    big = Some(at(8));
+                    unfinished = at(16) == u64::MAX;
+                }
+                b"JUNK" => unfinished = &b == NOT_FINISHED,
                 b"fmt " => {
-                    let mut b = [0u8; 16];
-                    f.read_exact(&mut b).map_err(|e| e.to_string())?;
-                    tag = u16::from_le_bytes([b[0], b[1]]);
+                    let tag = u16::from_le_bytes([b[0], b[1]]);
                     channels = u16::from_le_bytes([b[2], b[3]]);
                     rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                     bits = u16::from_le_bytes([b[14], b[15]]);
+                    // WAVE_FORMAT_PCM, or WAVE_FORMAT_EXTENSIBLE carrying PCM.
+                    pcm = tag == 1 || (tag == 0xFFFE && b[24..26] == [1, 0]);
                 }
                 b"data" => {
-                    // WAVE_FORMAT_PCM or WAVE_FORMAT_EXTENSIBLE carrying PCM.
-                    if !(tag == 1 || tag == 0xFFFE) || bits != 16 || !(1..=2).contains(&channels) || rate == 0 {
-                        return Err("unsupported".into());
+                    if !pcm || bits != 16 || !(1..=2).contains(&channels) || !(1000..=768_000).contains(&rate) {
+                        return Err(unsupported());
                     }
                     let data_off = pos + 8;
                     // A header that was never fixed up (crash) says 0: take everything that follows.
                     let avail = size.saturating_sub(data_off);
-                    let bytes = if len == 0 { avail } else { len.min(avail) };
+                    let len = if len == u32::MAX as u64 { big.unwrap_or(len) } else { len };
+                    let bytes = if len == 0 || unfinished { avail } else { len.min(avail) };
                     return Ok(WavSrc { f, data_off, rate, channels, frames: bytes / (channels as u64 * 2) });
                 }
                 _ => {}
@@ -88,8 +122,8 @@ impl WavSrc {
     pub fn read(&mut self, at: u64, n: usize) -> Result<Vec<i16>, String> {
         let n = n.min(self.frames.saturating_sub(at) as usize);
         let mut b = vec![0u8; n * self.channels as usize * 2];
-        self.f.seek(SeekFrom::Start(self.data_off + at * self.channels as u64 * 2)).map_err(|e| e.to_string())?;
-        self.f.read_exact(&mut b).map_err(|e| e.to_string())?;
+        self.f.seek(SeekFrom::Start(self.data_off + at * self.channels as u64 * 2)).map_err(io_text)?;
+        self.f.read_exact(&mut b).map_err(io_text)?;
         Ok(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect())
     }
 }
@@ -101,10 +135,9 @@ pub fn peaks(p: &Path, buckets: usize) -> Result<Vec<(i16, i16)>, String> {
     if src.frames == 0 || buckets == 0 {
         return Ok(out);
     }
-    let chunk = src.rate as usize; // one second at a time
     let mut at = 0u64;
     while at < src.frames {
-        let s = src.read(at, chunk)?;
+        let s = src.read(at, CHUNK as usize)?;
         for (i, fr) in s.chunks(src.channels as usize).enumerate() {
             let b = (((at + i as u64) as u128 * buckets as u128) / src.frames as u128) as usize;
             let o = &mut out[b.min(buckets - 1)];
@@ -113,58 +146,64 @@ pub fn peaks(p: &Path, buckets: usize) -> Result<Vec<(i16, i16)>, String> {
                 o.1 = o.1.max(v);
             }
         }
-        at += chunk as u64;
+        at += CHUNK;
     }
     Ok(out)
 }
 
-/// Saves `[from, to)` seconds of `src` (`to` ≤ 0 means "to the end") in the given format, streaming.
-pub fn save(src: &Path, from: f64, to: f64, dst: &Path, f: Format) -> Result<(), String> {
-    let mut w = WavSrc::open(src)?;
-    let a = ((from.max(0.0) * w.rate as f64) as u64).min(w.frames);
-    let b = if to > 0.0 { ((to * w.rate as f64) as u64).clamp(a, w.frames) } else { w.frames };
-    let tmp = dst.with_extension(format!("{}.lbfpart", f.ext()));
-    let r = match f {
-        Format::Wav => (|| -> Result<(), String> {
-            let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
-            let bytes = ((b - a) * w.channels as u64 * 2).min(u32::MAX as u64 - 36) as u32;
-            out.write_all(&wav_header_for(w.rate, w.channels, bytes)).map_err(|e| e.to_string())?;
-            let mut at = a;
-            while at < b {
-                let n = (b - at).min(w.rate as u64) as usize;
-                let s = w.read(at, n)?;
-                let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-                out.write_all(&bytes).map_err(|e| e.to_string())?;
-                at += n as u64;
-            }
-            out.sync_all().map_err(|e| e.to_string())
-        })(),
-        // Media Foundation picks the container from the extension: write to the real name, then move it into place.
-        Format::M4a | Format::Mp3 => {
-            let staging = tmp.with_extension(format!("lbfpart.{}", f.ext()));
-            let r = encode_mf(&mut w, a, b, &staging, f).and_then(|_| std::fs::rename(&staging, &tmp).map_err(|e| e.to_string()));
-            if r.is_err() {
-                let _ = std::fs::remove_file(&staging);
-            }
-            r
-        }
-    };
-    match r {
-        Ok(()) => std::fs::rename(&tmp, dst).map_err(|e| e.to_string()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+/// Same file under another spelling (letter case, short names, links)?
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-fn encode_mf(src: &mut WavSrc, a: u64, b: u64, dst: &Path, f: Format) -> Result<(), String> {
+/// Saves `[from, to)` seconds of `src` (without `to`: to the end) in the given format, streaming. `dst` appears when it is
+/// complete; `cancel` stops and leaves nothing behind.
+pub fn save(src: &Path, from: f64, to: Option<f64>, dst: &Path, f: Format, cancel: &AtomicBool) -> Result<(), String> {
+    if same_file(src, dst) {
+        return Err(tr("same-file"));
+    }
+    let mut w = WavSrc::open(src)?;
+    let a = ((from.max(0.0) * w.rate as f64) as u64).min(w.frames);
+    let b = to.map_or(w.frames, |t| ((t * w.rate as f64) as u64).min(w.frames));
+    if a >= b {
+        return Err(tr("empty-range"));
+    }
+    if !f.takes(w.rate) {
+        return Err(tr("bad-rate"));
+    }
+    // Media Foundation picks the container from the extension.
+    let staging = dst.with_extension(format!("lbfpart.{}", f.ext()));
+    let r = match f {
+        Format::Wav => write_wav(&mut w, a, b, &staging, cancel),
+        Format::M4a | Format::Mp3 => encode_mf(&mut w, a, b, &staging, f, cancel),
+    };
+    let r = r.and_then(|_| std::fs::rename(&staging, dst).map_err(io_text));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    r
+}
+
+fn write_wav(w: &mut WavSrc, a: u64, b: u64, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let mut out = File::create(dst).map_err(io_text)?;
+    out.write_all(&wav_header(w.rate, w.channels, (b - a) * w.channels as u64 * 2, None)).map_err(io_text)?;
+    let mut at = a;
+    while at < b {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(tr("cancelled"));
+        }
+        let n = (b - at).min(CHUNK) as usize;
+        let bytes: Vec<u8> = w.read(at, n)?.iter().flat_map(|v| v.to_le_bytes()).collect();
+        out.write_all(&bytes).map_err(io_text)?;
+        at += n as u64;
+    }
+    out.sync_all().map_err(io_text)
+}
+
+fn encode_mf(src: &mut WavSrc, a: u64, b: u64, dst: &Path, f: Format, cancel: &AtomicBool) -> Result<(), String> {
     let e = |x: windows::core::Error| x.message();
     let (rate, ch) = (src.rate, src.channels as u32);
-    if f == Format::M4a && ![44_100, 48_000].contains(&rate) {
-        return Err("AAC needs 44.1 or 48 kHz audio; save as WAV or MP3 instead.".into());
-    }
-    let wdst = lbf_win::wide(&dst.to_string_lossy());
+    let wdst = lbf_win::wide::wide_path(dst);
     // SAFETY: Media Foundation objects are local to this call; buffers are locked/unlocked in pairs.
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(e)?;
@@ -195,8 +234,12 @@ fn encode_mf(src: &mut WavSrc, a: u64, b: u64, dst: &Path, f: Format) -> Result<
             w.BeginWriting().map_err(e)?;
             let chunk_frames = rate as u64 / 10;
             let mut at = a;
-            let mut t: i64 = 0;
+            let time = |at: u64| ((at - a) * 10_000_000 / rate as u64) as i64;
             while at < b {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(tr("cancelled"));
+                }
+                let t = time(at);
                 let n = (b - at).min(chunk_frames) as usize;
                 let c = src.read(at, n)?;
                 at += n as u64;
@@ -209,11 +252,9 @@ fn encode_mf(src: &mut WavSrc, a: u64, b: u64, dst: &Path, f: Format) -> Result<
                 buf.SetCurrentLength(bytes as u32).map_err(e)?;
                 let s = MFCreateSample().map_err(e)?;
                 s.AddBuffer(&buf).map_err(e)?;
-                let d = n as i64 * 10_000_000 / rate as i64;
                 s.SetSampleTime(t).map_err(e)?;
-                s.SetSampleDuration(d).map_err(e)?;
+                s.SetSampleDuration(time(at) - t).map_err(e)?;
                 w.WriteSample(si, &s).map_err(e)?;
-                t += d;
             }
             w.Finalize().map_err(e)
         })();
@@ -229,8 +270,12 @@ pub fn parse_time(s: &str) -> Option<f64> {
         return None;
     }
     let mut total = 0.0;
-    for part in s.split(':') {
-        total = total * 60.0 + part.trim().parse::<f64>().ok()?;
+    for part in s.split(':').map(str::trim) {
+        // `parse` would also take "nan", "inf", "1e9" and "-5".
+        if !part.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        total = total * 60.0 + part.parse::<f64>().ok()?;
     }
     Some(total)
 }
@@ -252,63 +297,117 @@ mod tests {
         assert_eq!(parse_time("1:30"), Some(90.0));
         assert_eq!(parse_time("۱:۰۵"), Some(65.0));
         assert_eq!(parse_time("1:00:02.5"), Some(3602.5));
-        assert_eq!(parse_time("x"), None);
+        for bad in ["x", "nan", "inf", "1e3", "-5", "1:-30", "1::2", ".", ""] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
         assert_eq!(fmt_time(3725.4, true), "1:02:05.4");
         assert_eq!(fmt_time(65.0, false), "1:05");
     }
 
-    #[test]
-    fn record_and_export() {
-        use crate::capture::{RATE, wav_header};
-        let _c = lbf_win::com::ComGuard::sta();
-        let dir = std::env::temp_dir().join("lbf-rec-test");
-        let _ = std::fs::create_dir_all(&dir);
-        // System audio for ~1.2 s on the default device (silence is padded in when nothing plays).
-        // CI machines have no audio device at all: only the recording part is skipped there.
-        if crate::capture::devices(true).is_empty() {
-            eprintln!("no audio output device: recording part skipped");
-        } else {
-            let shared = std::sync::Arc::new(crate::capture::Shared::default());
-            let s2 = std::sync::Arc::clone(&shared);
-            let wav = dir.join("loop.wav");
-            let w2 = wav.clone();
-            let t = std::thread::spawn(move || {
-                let _c = lbf_win::com::ComGuard::sta();
-                crate::capture::record(&w2, true, None, &s2)
-            });
-            std::thread::sleep(std::time::Duration::from_millis(1200));
-            shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            let frames = t.join().unwrap().unwrap();
-            assert!(frames > RATE as u64 * 8 / 10, "{frames}");
+    /// A stereo or mono tone with a silent first half second.
+    fn tone(p: &Path, rate: u32, ch: u16, secs: u32) {
+        let mut b = wav_header(rate, ch, (rate * secs * ch as u32 * 2) as u64, None);
+        for i in 0..rate * secs {
+            let v = if i < rate / 2 { 0 } else { ((i as f64 * 440.0 * std::f64::consts::TAU / rate as f64).sin() * 12000.0) as i16 };
+            (0..ch).for_each(|_| b.extend(v.to_le_bytes()));
         }
-        // A 2-second 440 Hz tone that is silent for its first half second.
-        let tone: Vec<i16> = (0..RATE as usize * 2)
-            .flat_map(|i| {
-                let v = if i < RATE as usize / 2 { 0 } else { ((i as f64 * 440.0 * std::f64::consts::TAU / RATE as f64).sin() * 12000.0) as i16 };
-                [v, v]
-            })
-            .collect();
+        std::fs::write(p, b).unwrap();
+    }
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lbf-rec-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    static GO: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn export() {
+        let _c = lbf_win::com::ComGuard::sta();
+        let dir = dir("export");
         let src = dir.join("tone-src.wav");
-        let mut b = wav_header((tone.len() * 2) as u32).to_vec();
-        b.extend(tone.iter().flat_map(|v| v.to_le_bytes()));
-        std::fs::write(&src, b).unwrap();
+        tone(&src, 48_000, 2, 2);
         let pk = peaks(&src, 8).unwrap();
         assert_eq!(pk[0], (0, 0));
         assert!(pk[7].1 > 11_000 && pk[7].0 < -11_000, "{pk:?}");
         for f in Format::ALL {
             let p = dir.join(format!("tone.{}", f.ext()));
-            save(&src, 0.5, 1.5, &p, f).map_err(|e| format!("{f:?}: {e}")).unwrap();
+            save(&src, 0.5, Some(1.5), &p, f, &GO).map_err(|e| format!("{f:?}: {e}")).unwrap();
             let len = std::fs::metadata(&p).unwrap().len();
             assert!(len > 10_000, "{f:?} {len}");
         }
         let back = WavSrc::open(&dir.join("tone.wav")).unwrap();
-        assert_eq!((back.frames, back.rate, back.channels), (RATE as u64, RATE, 2));
-        // Mono 44.1 kHz input works too.
-        let mono = dir.join("mono.wav");
-        let mut b = crate::capture::wav_header_for(44_100, 1, 88_200).to_vec();
-        b.extend(std::iter::repeat_n(0u8, 88_200));
-        std::fs::write(&mono, b).unwrap();
-        save(&mono, 0.0, 0.0, &dir.join("mono.m4a"), Format::M4a).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((back.frames, back.rate, back.channels), (48_000, 48_000, 2));
+        // Other rates; those the encoders do not take say so and leave nothing behind.
+        for rate in [8_000, 22_050, 32_000, 44_100, 96_000] {
+            for ch in [1, 2] {
+                let s = dir.join("in.wav");
+                tone(&s, rate, ch, 1);
+                for f in Format::ALL {
+                    let p = dir.join(format!("{rate}-{ch}.{}", f.ext()));
+                    let r = save(&s, 0.0, None, &p, f, &GO);
+                    assert_eq!(r.is_ok(), f.takes(rate), "{rate} {ch} {f:?} {r:?}");
+                    assert_eq!(p.exists(), f.takes(rate));
+                }
+            }
+        }
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path().to_string_lossy().contains("lbfpart")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_original_is_never_replaced() {
+        let _c = lbf_win::com::ComGuard::sta();
+        let dir = dir("same");
+        let src = dir.join("Take.wav");
+        tone(&src, 48_000, 2, 2);
+        for other in ["Take.wav", "tAKE.WAV", "../x/Take.wav"] {
+            let other = other.replace("../x", &format!("../{}", dir.file_name().unwrap().to_string_lossy()));
+            assert!(save(&src, 0.5, Some(1.0), &dir.join(other), Format::Wav, &GO).is_err());
+        }
+        assert_eq!(WavSrc::open(&src).unwrap().frames, 96_000);
+        // An empty range, or a cancelled export, does not touch an existing file.
+        let old = dir.join("old.wav");
+        for (from, to, cancel) in [(1.5, Some(0.5), false), (9.0, None, false), (0.0, Some(0.0), false), (0.0, None, true)] {
+            for f in Format::ALL {
+                std::fs::write(&old, b"old").unwrap();
+                assert!(save(&src, from, to, &old, f, &AtomicBool::new(cancel)).is_err());
+                assert_eq!(std::fs::read(&old).unwrap(), b"old");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strange_wav_files() {
+        let dir = dir("strange");
+        let p = dir.join("a.wav");
+        let try_it = |b: &[u8]| {
+            std::fs::write(&p, b).unwrap();
+            WavSrc::open(&p).map(|w| w.frames).ok()
+        };
+        let good = |tag: u16, bits: u16, ch: u16| {
+            let mut h = wav_header(48_000, ch, 400, None);
+            h[20..22].copy_from_slice(&tag.to_le_bytes());
+            h[34..36].copy_from_slice(&bits.to_le_bytes());
+            h.extend([1; 400]);
+            h
+        };
+        assert_eq!(try_it(&good(1, 16, 2)), Some(100));
+        assert_eq!(try_it(&good(1, 16, 1)), Some(200));
+        // 24 bit, float, six channels, compressed: refused, not played as noise.
+        for (t, b, c) in [(1, 24, 2), (3, 32, 2), (1, 16, 6), (1, 8, 1), (2, 16, 2), (0xFFFE, 16, 2)] {
+            assert_eq!(try_it(&good(t, b, c)), None);
+        }
+        // Text behind the sound is not sound; a file cut short ends where it ends.
+        let mut b = good(1, 16, 2);
+        b.extend(b"LIST\x04\0\0\0abcd");
+        assert_eq!(try_it(&b), Some(100));
+        assert_eq!(try_it(&good(1, 16, 2)[..244]), Some(50));
+        for n in 0..44 {
+            assert_eq!(try_it(&good(1, 16, 2)[..n]), None);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

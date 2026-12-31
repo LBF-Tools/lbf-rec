@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! The recorder window.
 
-use crate::capture::{self, RATE, Shared};
+use crate::capture::{self, Done, RATE, Shared, io_text, marks_file};
 use crate::encode::{self, Format, fmt_time, parse_time};
 use lbf_core::{AppPaths, settings as cfg};
 use lbf_i18n::{Arg, num, tr, tr_args};
-use lbf_ui::dialogs::{self, Filter, Icon};
+use lbf_ui::dialogs::{self, Filter};
 use lbf_ui::font::FontKind;
 use lbf_ui::layout::Rect;
 use lbf_ui::theme::TextColor;
@@ -15,14 +15,14 @@ use lbf_ui::{Ctl, EditOpts, Flow, Handler, Win};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DeleteObject, FillRect, HGDIOBJ, InvalidateRect, LineTo, MoveToEx, PS_SOLID, ScreenToClient, SelectObject,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{EN_CHANGE, GetClientRect, GetCursorPos, STN_DBLCLK, WM_DRAWITEM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{EN_CHANGE, GetClientRect, GetCursorPos, STN_DBLCLK, WM_DRAWITEM, WM_ENDSESSION};
 // Static-control styles (SS_OWNERDRAW | SS_NOTIFY); kept local to avoid pulling in Win32_System_SystemServices.
 const WAVE_STYLE: u32 = 13 | 256;
 
@@ -51,6 +51,8 @@ const ID_DEVICE: u16 = 120;
 const ID_WAVE: u16 = 121;
 const PEAK_BUCKETS: usize = 2048;
 const TIMER_UI: usize = 1;
+/// Runs once, when the recording has been played to its end.
+const TIMER_PLAYED: usize = 2;
 const MSG_DONE: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_SAVED: u32 = lbf_ui::WM_TOOL + 2;
 const MSG_PEAKS: u32 = lbf_ui::WM_TOOL + 3;
@@ -114,6 +116,8 @@ struct App {
     /// Levels sampled while recording, drawn live.
     live: Vec<u16>,
     devices: Vec<(String, String)>,
+    /// A running "Save as": its thread, and the flag that stops it.
+    saving: Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>,
 }
 
 pub fn run(paths: AppPaths) {
@@ -131,6 +135,7 @@ pub fn run(paths: AppPaths) {
         peaks: vec![],
         live: vec![],
         devices: vec![],
+        saving: None,
     };
     let spec = WindowSpec {
         class: "LBF.Rec.Main".into(),
@@ -170,18 +175,16 @@ fn stamp() -> String {
     format!("{}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-fn play(path: Option<&std::path::Path>) {
+fn play(path: Option<&std::path::Path>) -> bool {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
     // SAFETY: plain call; a null name stops playback.
     unsafe {
         match path {
             Some(p) => {
-                let w = lbf_win::wide(&p.to_string_lossy());
-                let _ = PlaySoundW(windows::core::PCWSTR(w.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+                let w = lbf_win::wide::wide_path(p);
+                p.exists() && PlaySoundW(windows::core::PCWSTR(w.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT).as_bool()
             }
-            None => {
-                let _ = PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC);
-            }
+            None => PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC).as_bool(),
         }
     }
 }
@@ -196,7 +199,32 @@ impl App {
     }
 
     fn save_settings(&self) {
-        let _ = cfg::save(&self.paths.config_dir.join("settings.toml"), &self.s);
+        if let Err(e) = cfg::save(&self.paths.config_dir.join("settings.toml"), &self.s) {
+            self.say(&io_text(e), TextColor::Bad);
+        }
+    }
+
+    fn say(&self, text: &str, color: TextColor) {
+        let ui = self.ui();
+        ui.status.set_text(text);
+        ui.status.set_color(Some(color));
+    }
+
+    fn stop_playing(&mut self, w: Win) {
+        if self.playing {
+            play(None);
+            self.playing = false;
+            w.kill_timer(TIMER_PLAYED);
+        }
+    }
+
+    /// Writes the markers next to the recording: at once, so that they are there whatever happens to the program.
+    fn save_marks(&self) {
+        let Some(p) = &self.current else { return };
+        let t: String = self.marks.iter().map(|m| fmt_time(*m, true) + "\r\n").collect();
+        if let Err(e) = std::fs::write(marks_file(p), t) {
+            self.say(&io_text(e), TextColor::Bad);
+        }
     }
 
     fn recording(&self) -> bool {
@@ -228,9 +256,10 @@ impl App {
         }));
         ui.state.set_color(Some(if rec && !paused { TextColor::Bad } else { TextColor::Muted }));
         let has_last = self.last.is_some() && !rec;
-        for c in [&ui.from, &ui.to, &ui.format, &ui.save, &ui.play, &ui.show] {
+        for c in [&ui.from, &ui.to, &ui.format, &ui.play, &ui.show] {
             c.enable(has_last);
         }
+        ui.save.enable(has_last && self.saving.is_none());
         ui.format.set_text(&format!("{} ▾", Format::ALL[self.s.format.min(2)].ext().to_uppercase()));
         ui.play.set_text(&tr(if self.playing { "stop-playing" } else { "play" }));
         match &self.last {
@@ -253,37 +282,118 @@ impl App {
 
     fn start(&mut self, w: Win) {
         let dir = self.folder();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.ui().status.set_text(&e.to_string());
-            return;
-        }
-        play(None);
-        self.playing = false;
         // The order comes from the strings: in Persian the timestamp goes first, or bidi rules would show the date reversed.
-        let path = dir.join(format!("{}.wav", tr_args("file-name", &[("stamp", Arg::from(stamp()))])));
+        let stem = tr_args("file-name", &[("stamp", Arg::from(stamp()))]);
+        let (path, file) = match std::fs::create_dir_all(&dir).and_then(|_| capture::new_file(&dir, &stem)) {
+            Ok(f) => f,
+            Err(e) => {
+                self.say(
+                    &tr_args("no-file", &[("folder", Arg::from(lbf_i18n::ltr(&dir.display().to_string()))), ("error", Arg::from(io_text(e)))]),
+                    TextColor::Bad,
+                );
+                return;
+            }
+        };
+        self.stop_playing(w);
         let shared = Arc::new(Shared::default());
-        let (s2, p2, sys, h) = (Arc::clone(&shared), path.clone(), self.s.system_audio, w.handle());
+        let (s2, sys, h) = (Arc::clone(&shared), self.s.system_audio, w.handle());
         let dev = self.device_id();
         self.worker = Some(std::thread::spawn(move || {
             let _com = lbf_win::com::ComGuard::sta();
-            let r = capture::record(&p2, sys, dev.as_deref(), &s2);
+            let r = capture::record(file, sys, dev.as_deref(), &s2);
             h.post(MSG_DONE, r);
         }));
         self.shared = Some(shared);
         self.current = Some(path);
         self.marks.clear();
-        self.peaks.clear();
         self.live.clear();
         self.show_marks();
-        self.ui().status.set_text("");
+        self.say("", TextColor::Muted);
         w.set_timer(TIMER_UI, 100);
         self.sync(w);
+        self.redraw_wave();
+    }
+
+    /// The recording is over, by the button or by itself.
+    fn recorded(&mut self, w: Win, r: Done) {
+        w.kill_timer(TIMER_UI);
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
+        self.shared = None;
+        self.ui().level.set_progress(0);
+        let Some(p) = self.current.take() else { return };
+        let error = r.trouble.map(|e| [("error", Arg::from(e))]);
+        if r.frames == 0 {
+            // Nothing came: the file is ours and empty. The recording before it stays on the screen.
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(marks_file(&p));
+            self.ui().time.set_text(&num(fmt_time(0.0, true)));
+            match self.last.clone() {
+                Some((p, secs)) => self.open(w, p, secs),
+                None => {
+                    self.marks.clear();
+                    self.show_marks();
+                    self.sync(w);
+                }
+            }
+            if let Some(e) = error {
+                self.say(&tr_args("rec-failed", &e), TextColor::Bad);
+            }
+            return;
+        }
+        let secs = r.frames as f64 / RATE as f64;
+        self.ui().time.set_text(&num(fmt_time(secs, true)));
+        self.open(w, p, secs);
+        match error {
+            Some(e) => self.say(&tr_args("rec-ended", &e), TextColor::Bad),
+            None => self.say(&tr("saved-wav"), TextColor::Ok),
+        }
+    }
+
+    /// Shows a recording: its waveform and markers, with an empty trim range.
+    fn open(&mut self, w: Win, p: PathBuf, secs: f64) {
+        self.marks = std::fs::read_to_string(marks_file(&p)).map(|t| t.lines().filter_map(parse_time).collect()).unwrap_or_default();
+        self.show_marks();
+        self.ui().from.set_text("");
+        self.ui().to.set_text("");
+        self.peaks.clear();
+        self.last = Some((p, secs));
+        self.load_peaks(w);
+        self.redraw_wave();
+        self.sync(w);
+    }
+
+    /// Before the program ends: closes the recording properly and drops an unfinished export.
+    fn finish(&mut self) {
+        self.stop();
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
+        if let Some((t, cancel)) = self.saving.take() {
+            cancel.store(true, Ordering::Relaxed);
+            let _ = t.join();
+        }
     }
 
     fn stop(&mut self) {
         if let Some(s) = &self.shared {
             s.stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Saves a range of `src` as `dst` in the background.
+    fn save_as(&mut self, w: Win, src: PathBuf, from: f64, to: Option<f64>, dst: PathBuf, f: Format) {
+        self.say(&tr("saving"), TextColor::Muted);
+        let (h, cancel) = (w.handle(), Arc::new(AtomicBool::new(false)));
+        let flag = Arc::clone(&cancel);
+        let t = std::thread::spawn(move || {
+            let _com = lbf_win::com::ComGuard::sta();
+            let r = encode::save(&src, from, to, &dst, f, &flag).map(|_| dst);
+            h.post(MSG_SAVED, r);
+        });
+        self.saving = Some((t, cancel));
+        self.sync(w);
     }
 
     fn device_id(&self) -> Option<String> {
@@ -411,6 +521,7 @@ impl App {
         if double {
             ui.from.set_text("");
             ui.to.set_text("");
+            self.redraw_wave();
             return;
         }
         let mut pt = POINT::default();
@@ -428,7 +539,13 @@ impl App {
         let t = fmt_time(x.clamp(0, wd) as f64 / wd as f64 * total, true);
         // SAFETY: plain key-state query.
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        if shift { ui.to.set_text(&t) } else { ui.from.set_text(&t) }
+        if shift {
+            ui.to.set_text(&t)
+        } else {
+            ui.from.set_text(&t)
+        }
+        // Changes made here are not reported by the boxes (`EN_CHANGE`) while this runs.
+        self.redraw_wave();
     }
 
     fn elapsed(&self) -> f64 {
@@ -523,6 +640,9 @@ impl Handler for App {
 
     fn on_command(&mut self, w: Win, id: u16, code: u16) {
         match id {
+            // Enter in the boxes of the trim range is not meant to start a recording (code 0 comes from the key, too).
+            // SAFETY: plain query.
+            ID_RECORD if [self.ui().from.0, self.ui().to.0].contains(&unsafe { GetFocus() }) => {}
             ID_RECORD => {
                 if self.recording() {
                     self.stop();
@@ -567,8 +687,11 @@ impl Handler for App {
                 self.sync(w);
             }
             ID_MARK => {
-                self.marks.push(self.elapsed());
-                self.show_marks();
+                if self.recording() {
+                    self.marks.push(self.elapsed());
+                    self.show_marks();
+                    self.save_marks();
+                }
             }
             ID_FOLDER => {
                 if let Some(p) = dialogs::pick_folder(Some(w.hwnd), &tr("folder")) {
@@ -592,49 +715,48 @@ impl Handler for App {
                 }
             }
             ID_SAVE => {
-                let Some((src, _)) = self.last.clone() else { return };
+                let Some((src, secs)) = self.last.clone() else { return };
+                if self.saving.is_some() {
+                    return;
+                }
                 let ui = self.ui();
                 let (ft, tt) = (ui.from.text(), ui.to.text());
-                let from = if ft.trim().is_empty() { Some(0.0) } else { parse_time(&ft) };
-                let to = if tt.trim().is_empty() { Some(0.0) } else { parse_time(&tt) };
-                let (Some(from), Some(to)) = (from, to) else {
-                    ui.status.set_text(&tr("bad-time"));
-                    ui.status.set_color(Some(TextColor::Bad));
+                let part = |t: &str| if t.trim().is_empty() { Some(None) } else { parse_time(t).map(Some) };
+                let (Some(from), Some(to)) = (part(&ft), part(&tt)) else {
+                    self.say(&tr("bad-time"), TextColor::Bad);
                     return;
                 };
+                let from = from.unwrap_or(0.0);
+                if to.unwrap_or(secs) <= from {
+                    self.say(&tr("empty-range"), TextColor::Bad);
+                    return;
+                }
                 let f = Format::ALL[self.s.format.min(2)];
                 let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let trimmed = from > 0.0 || to > 0.0;
+                let trimmed = from > 0.0 || to.is_some();
                 let name = if trimmed { format!("{stem} ({}).{}", tr("trimmed"), f.ext()) } else { format!("{stem}.{}", f.ext()) };
                 let (fname, fspec) = (tr(&format!("fmt-{}", f.ext())), format!("*.{}", f.ext()));
                 let filter: [Filter; 1] = [(fname.as_str(), fspec.as_str())];
                 let Some(dst) = dialogs::save_file(Some(w.hwnd), &tr("save-as"), &name, &filter, f.ext()) else { return };
-                if dst == src {
-                    ui.status.set_text(&tr("same-file"));
-                    return;
-                }
-                ui.status.set_text(&tr("saving"));
-                ui.status.set_color(Some(TextColor::Muted));
-                let h = w.handle();
-                std::thread::spawn(move || {
-                    let _com = lbf_win::com::ComGuard::sta();
-                    let r = encode::save(&src, from, to, &dst, f).map(|_| dst);
-                    h.post(MSG_SAVED, r);
-                });
+                // A name typed with another known ending decides: no MP3 with WAV inside.
+                self.save_as(w, src, from, to, dst.clone(), Format::of(&dst).unwrap_or(f));
             }
             ID_PLAY => {
                 if self.playing {
-                    play(None);
-                    self.playing = false;
-                } else if let Some((p, _)) = &self.last {
-                    play(Some(p));
-                    self.playing = true;
+                    self.stop_playing(w);
+                } else if let Some((p, secs)) = &self.last {
+                    self.playing = play(Some(p));
+                    if self.playing {
+                        w.set_timer(TIMER_PLAYED, (secs * 1000.0) as u32 + 500);
+                    } else {
+                        self.say(&tr("cannot-play"), TextColor::Bad);
+                    }
                 }
                 self.sync(w);
             }
             ID_SHOW => {
                 if let Some((p, _)) = &self.last {
-                    let _ = lbf_win::process::shell_execute(Some(w.hwnd), "open", "explorer.exe", &[format!("/select,{}", p.display())]);
+                    lbf_win::fileinfo::reveal(p);
                 }
             }
             _ => {}
@@ -647,28 +769,24 @@ impl Handler for App {
             return;
         }
         if let Some(p) = files.into_iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))) {
-            let secs = match encode::WavSrc::open(&p) {
-                Ok(s) => s.secs(),
-                Err(_) => {
-                    self.ui().status.set_text(&tr("unsupported-wav"));
-                    self.ui().status.set_color(Some(TextColor::Bad));
-                    return;
+            match encode::WavSrc::open(&p) {
+                Ok(s) => {
+                    self.stop_playing(w);
+                    self.open(w, p, s.secs());
+                    self.say(&tr("wave-hint"), TextColor::Muted);
                 }
-            };
-            self.marks = std::fs::read_to_string(p.with_extension("markers.txt")).map(|t| t.lines().filter_map(parse_time).collect()).unwrap_or_default();
-            self.show_marks();
-            self.ui().from.set_text("");
-            self.ui().to.set_text("");
-            self.ui().status.set_text("");
-            self.peaks.clear();
-            self.last = Some((p, secs));
-            self.load_peaks(w);
-            self.redraw_wave();
-            self.sync(w);
+                Err(e) => self.say(&e, TextColor::Bad),
+            }
         }
     }
 
-    fn on_timer(&mut self, w: Win, _id: usize) {
+    fn on_timer(&mut self, w: Win, id: usize) {
+        if id == TIMER_PLAYED {
+            w.kill_timer(TIMER_PLAYED);
+            self.playing = false;
+            self.sync(w);
+            return;
+        }
         let Some(s) = self.shared.clone() else {
             w.kill_timer(TIMER_UI);
             return;
@@ -677,7 +795,7 @@ impl Handler for App {
         ui.time.set_text(&num(fmt_time(self.elapsed(), true)));
         // Perceptual-ish meter: square root of the peak.
         let lvl = s.level.load(Ordering::Relaxed) as f64 / 1000.0;
-        ui.level.set_progress((lvl.sqrt() * 100.0) as u32);
+        ui.level.set_progress((lvl.sqrt() * 1000.0) as u32);
         if !s.paused.load(Ordering::Relaxed) {
             self.live.push((lvl.sqrt() * 1000.0) as u16);
         }
@@ -687,41 +805,9 @@ impl Handler for App {
     fn on_app(&mut self, w: Win, msg: u32, _wparam: WPARAM, lparam: LPARAM) {
         match msg {
             MSG_DONE => {
-                // SAFETY: posted with Result<u64, String>.
-                let r = unsafe { lbf_ui::post::take::<Result<u64, String>>(lparam) };
-                w.kill_timer(TIMER_UI);
-                if let Some(t) = self.worker.take() {
-                    let _ = t.join();
-                }
-                self.shared = None;
-                let path = self.current.take();
-                let ui = self.ui();
-                ui.level.set_progress(0);
-                match (r, path) {
-                    (Ok(frames), Some(p)) => {
-                        let secs = frames as f64 / RATE as f64;
-                        if !self.marks.is_empty() {
-                            let t: Vec<String> = self.marks.iter().map(|m| fmt_time(*m, true)).collect();
-                            let _ = std::fs::write(p.with_extension("markers.txt"), t.join("\r\n") + "\r\n");
-                        }
-                        ui.time.set_text(&num(fmt_time(secs, true)));
-                        ui.status.set_text(&tr("saved-wav"));
-                        ui.status.set_color(Some(TextColor::Ok));
-                        ui.from.set_text("");
-                        ui.to.set_text("");
-                        self.last = Some((p, secs));
-                        self.load_peaks(w);
-                    }
-                    (Err(e), p) => {
-                        if let Some(p) = p.filter(|p| std::fs::metadata(p).map(|m| m.len() <= 44).unwrap_or(false)) {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        ui.status.set_text(&tr_args("rec-failed", &[("error", Arg::from(e))]));
-                        ui.status.set_color(Some(TextColor::Bad));
-                    }
-                    _ => {}
-                }
-                self.sync(w);
+                // SAFETY: posted with Done.
+                let r = unsafe { lbf_ui::post::take::<Done>(lparam) };
+                self.recorded(w, r);
             }
             MSG_PEAKS => {
                 // SAFETY: posted with (PathBuf, Vec<(i16, i16)>).
@@ -734,21 +820,27 @@ impl Handler for App {
             MSG_SAVED => {
                 // SAFETY: posted with Result<PathBuf, String>.
                 let r = unsafe { lbf_ui::post::take::<Result<PathBuf, String>>(lparam) };
-                let ui = self.ui();
+                if let Some((t, _)) = self.saving.take() {
+                    let _ = t.join();
+                }
                 match r {
                     Ok(p) => {
-                        ui.status
-                            .set_text(&tr_args("exported", &[("name", Arg::from(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))]));
-                        ui.status.set_color(Some(TextColor::Ok));
+                        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        self.say(&tr_args("exported", &[("name", Arg::from(lbf_i18n::ltr(&name)))]), TextColor::Ok);
                     }
-                    Err(e) => dialogs::message(Some(w.hwnd), &e, &tr("app-title"), Icon::Warning),
+                    Err(e) => self.say(&tr_args("save-failed", &[("error", Arg::from(e))]), TextColor::Bad),
                 }
+                self.sync(w);
             }
             _ => {}
         }
     }
 
-    fn on_message(&mut self, _w: Win, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn on_message(&mut self, _w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        // Windows shuts down and ends the program after this message.
+        if msg == WM_ENDSESSION && wparam.0 != 0 {
+            self.finish();
+        }
         if msg == WM_DRAWITEM {
             // SAFETY: WM_DRAWITEM carries a DRAWITEMSTRUCT pointer.
             let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
@@ -760,12 +852,11 @@ impl Handler for App {
         None
     }
 
-    fn on_close(&mut self, _w: Win) -> bool {
-        // Finish the file properly before leaving.
-        self.stop();
-        if let Some(t) = self.worker.take() {
-            let _ = t.join();
+    fn on_close(&mut self, w: Win) -> bool {
+        if self.saving.as_ref().is_some_and(|(t, _)| !t.is_finished()) && !dialogs::ask_yes_no(Some(w.hwnd), &tr("close-saving"), &tr("app-title")) {
+            return false;
         }
+        self.finish();
         play(None);
         true
     }
