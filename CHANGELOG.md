@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2027-01-01
 
 - WASAPI capture of the default microphone or system audio (loopback, silence-padded), straight to WAV with a crash-safe header.
 - Pause/resume, markers (saved as a sidecar text file), live level meter.
